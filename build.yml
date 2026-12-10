@@ -1,0 +1,491 @@
+name: Build Jarvis APK
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Write project files
+        run: |
+          mkdir -p jarvis && cd jarvis
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.jarvis"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.jarvis"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("ai.picovoice:porcupine-android:3.0.2")
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.CALL_PHONE"/>
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+              </queries>
+
+              <application android:label="@string/app_name" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".JarvisService" android:exported="false" android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          JARVIS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/jarvis/CommandHandler.kt')"
+          cat > 'app/src/main/java/com/example/jarvis/CommandHandler.kt' <<'JARVIS_EOF'
+          package com.example.jarvis
+
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.BatteryManager
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract
+          import android.provider.Settings
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.*
+          import java.util.concurrent.Executors
+
+          class CommandHandler(private val ctx: Context) {
+              private val io = Executors.newCachedThreadPool()
+              private val history = JSONArray()
+              private var torchOn = false
+
+              private fun launch(i: Intent) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(i) }
+              private fun view(url: String) = launch(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+              private fun enc(s: String) = Uri.encode(s)
+
+              fun handle(q: String, reply: (String) -> Unit) {
+                  val c = q.replace(Regex("[?!.,]"), "").trim()
+                  try {
+                      when {
+                          Regex("what time|current time|^time$").containsMatchIn(c) ->
+                              reply("It's " + SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date()))
+                          Regex("what('s| is) (the )?date|what day|today's date").containsMatchIn(c) ->
+                              reply("Today is " + SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date()))
+                          "battery" in c -> {
+                              val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                              reply("Battery is at ${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)} percent")
+                          }
+                          Regex("(flash ?light|torch)").containsMatchIn(c) -> {
+                              val on = !Regex("\\boff\\b").containsMatchIn(c)
+                              val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                              cm.setTorchMode(cm.cameraIdList.first(), on); torchOn = on
+                              reply(if (on) "Flashlight on" else "Flashlight off")
+                          }
+                          Regex("volume up|louder").containsMatchIn(c) -> { vol(AudioManager.ADJUST_RAISE); reply("Volume up") }
+                          Regex("volume down|quieter|lower the volume").containsMatchIn(c) -> { vol(AudioManager.ADJUST_LOWER); reply("Volume down") }
+                          Regex("\\bmute\\b").containsMatchIn(c) -> { vol(AudioManager.ADJUST_MUTE); reply("Muted") }
+                          Regex("timer").containsMatchIn(c) -> timer(c, reply)
+                          Regex("alarm").containsMatchIn(c) -> alarm(c, reply)
+                          c.startsWith("call ") -> call(c.removePrefix("call ").trim(), reply)
+                          Regex("^(navigate|directions|take me) (to )?(.+)").find(c) != null -> {
+                              val d = Regex("^(navigate|directions|take me) (to )?(.+)").find(c)!!.groupValues[3]
+                              launch(Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=${enc(d)}")).setPackage("com.google.android.apps.maps"))
+                              reply("Navigating to $d")
+                          }
+                          Regex("^(play|watch) (.+)").find(c) != null -> {
+                              val s = Regex("^(play|watch) (.+)").find(c)!!.groupValues[2].removeSuffix(" on youtube")
+                              view("https://www.youtube.com/results?search_query=${enc(s)}"); reply("Searching YouTube for $s")
+                          }
+                          Regex("^(search|google|look up)( for)? (.+)").find(c) != null -> {
+                              val s = Regex("^(search|google|look up)( for)? (.+)").find(c)!!.groupValues[3]
+                              view("https://www.google.com/search?q=${enc(s)}"); reply("Searching for $s")
+                          }
+                          c.startsWith("open settings") || c.contains("wifi settings") -> {
+                              launch(Intent(if ("wifi" in c) Settings.ACTION_WIFI_SETTINGS else Settings.ACTION_SETTINGS)); reply("Opening settings")
+                          }
+                          Regex("^(open|launch|start) (.+)").find(c) != null -> {
+                              val n = Regex("^(open|launch|start) (.+)").find(c)!!.groupValues[2].removePrefix("the ").removeSuffix(" app")
+                              reply(if (openApp(n)) "Opening $n" else "I couldn't find an app called $n")
+                          }
+                          Regex("\\bjoke\\b").containsMatchIn(c) -> reply("I would tell you a UDP joke, but you might not get it.")
+                          Regex("^(thanks|thank you)").containsMatchIn(c) -> reply("Always a pleasure.")
+                          else -> askClaude(q, reply)
+                      }
+                  } catch (e: Exception) { reply("Sorry, that command failed.") }
+              }
+
+              private fun vol(dir: Int) =
+                  (ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
+                      .adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+
+              private fun openApp(name: String): Boolean {
+                  val pm = ctx.packageManager
+                  val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val hit = pm.queryIntentActivities(i, 0).firstOrNull {
+                      it.loadLabel(pm).toString().lowercase().contains(name.lowercase())
+                  } ?: return false
+                  pm.getLaunchIntentForPackage(hit.activityInfo.packageName)?.let { launch(it); return true }
+                  return false
+              }
+
+              private fun timer(c: String, reply: (String) -> Unit) {
+                  val m = Regex("(\\d+)\\s*(second|sec|minute|min|hour)").find(c) ?: return reply("For how long?")
+                  val n = m.groupValues[1].toInt()
+                  val s = when { m.groupValues[2].startsWith("h") -> n * 3600; m.groupValues[2].startsWith("m") -> n * 60; else -> n }
+                  launch(Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, s).putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                  reply("Timer set for $n ${m.groupValues[2]}s")
+              }
+
+              private fun alarm(c: String, reply: (String) -> Unit) {
+                  val m = Regex("(\\d{1,2})(?::| )?(\\d{2})?\\s*(a m|p m|am|pm)?").find(c.replace(".", "")) ?: return reply("For what time?")
+                  var h = m.groupValues[1].toInt(); val min = m.groupValues[2].ifEmpty { "0" }.toInt()
+                  val ap = m.groupValues[3].replace(" ", "")
+                  if (ap == "pm" && h < 12) h += 12; if (ap == "am" && h == 12) h = 0
+                  launch(Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, h)
+                      .putExtra(AlarmClock.EXTRA_MINUTES, min).putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                  reply("Alarm set for %d:%02d".format(h, min))
+              }
+
+              private fun call(name: String, reply: (String) -> Unit) {
+                  var number: String? = if (name.replace(" ", "").all { it.isDigit() || it == '+' }) name.replace(" ", "") else null
+                  if (number == null) {
+                      ctx.contentResolver.query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                          "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?", arrayOf("%$name%"), null
+                      )?.use { if (it.moveToFirst()) number = it.getString(0) }
+                  }
+                  val n = number ?: return reply("I couldn't find $name in your contacts")
+                  launch(Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(n)))); reply("Calling $name")
+              }
+
+              /** Open-ended questions go to Claude using the API key saved in the app. */
+              private fun askClaude(q: String, reply: (String) -> Unit) {
+                  val key = ctx.getSharedPreferences("jarvis", Context.MODE_PRIVATE).getString("api_key", "") ?: ""
+                  if (key.isEmpty()) return reply("Add your API key in the app so I can answer open questions.")
+                  io.execute {
+                      try {
+                          history.put(JSONObject().put("role", "user").put("content", q))
+                          val body = JSONObject().put("model", "claude-sonnet-5-5").put("max_tokens", 200)
+                              .put("system", "You are JARVIS, a concise, witty voice assistant. Answer in plain spoken English, max 40 words, no markdown or lists.")
+                              .put("messages", history)
+                          val con = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                          con.requestMethod = "POST"; con.doOutput = true; con.connectTimeout = 10000; con.readTimeout = 20000
+                          con.setRequestProperty("x-api-key", key)
+                          con.setRequestProperty("anthropic-version", "2023-06-01")
+                          con.setRequestProperty("content-type", "application/json")
+                          con.outputStream.use { it.write(body.toString().toByteArray()) }
+                          val txt = (if (con.responseCode < 300) con.inputStream else con.errorStream).bufferedReader().readText()
+                          if (con.responseCode >= 300) { history.remove(history.length() - 1); return@execute reply("My knowledge core returned an error.") }
+                          val ans = JSONObject(txt).getJSONArray("content").getJSONObject(0).getString("text").replace(Regex("[*_#`]"), "")
+                          history.put(JSONObject().put("role", "assistant").put("content", ans))
+                          while (history.length() > 12) history.remove(0)
+                          reply(ans)
+                      } catch (e: Exception) { reply("I couldn't reach the network.") }
+                  }
+              }
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/jarvis/JarvisService.kt')"
+          cat > 'app/src/main/java/com/example/jarvis/JarvisService.kt' <<'JARVIS_EOF'
+          package com.example.jarvis
+
+          import ai.picovoice.porcupine.Porcupine
+          import ai.picovoice.porcupine.PorcupineManager
+          import ai.picovoice.porcupine.PorcupineManagerCallback
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.os.*
+          import android.speech.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.io.File
+          import java.util.Locale
+
+          /**
+           * Always-on assistant. Porcupine detects the wake word on-device (tiny CPU/battery cost,
+           * works with the screen off). On detection: beep instantly, listen once, run the command, speak, resume.
+           */
+          class JarvisService : Service(), TextToSpeech.OnInitListener {
+              private val main = Handler(Looper.getMainLooper())
+              private var porcupine: PorcupineManager? = null
+              private var recognizer: SpeechRecognizer? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+              private lateinit var tts: TextToSpeech
+              private lateinit var commands: CommandHandler
+              private var ttsReady = false
+              private var speaking = false
+              private var running = true
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val ch = "jarvis"
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel(ch, "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, ch).setContentTitle("Jarvis is listening")
+                      .setContentText("Say “Jarvis” (works on lock screen)")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).setOngoing(true).build()
+                  if (Build.VERSION.SDK_INT >= 29)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, n)
+
+                  wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:wake").apply { acquire() }
+                  commands = CommandHandler(this)
+                  tts = TextToSpeech(this, this)
+              }
+
+              override fun onInit(status: Int) {
+                  if (status != TextToSpeech.SUCCESS) return
+                  tts.language = Locale.getDefault(); tts.setPitch(0.85f)
+                  tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(id: String?) {}
+                      override fun onError(id: String?) { main.post { speaking = false; resumeWake() } }
+                      override fun onDone(id: String?) { main.post { speaking = false; resumeWake() } }
+                  })
+                  ttsReady = true
+                  initWake()
+              }
+
+              private fun initWake() {
+                  val key = getSharedPreferences("jarvis", MODE_PRIVATE).getString("pv_key", "") ?: ""
+                  if (key.isEmpty()) { speak("Add your Picovoice access key in the app."); return }
+                  try {
+                      val b = PorcupineManager.Builder().setAccessKey(key).setSensitivity(0.7f)
+                      // Optional custom "Hey Jarvis" model: put hey_jarvis.ppn in app/src/main/assets
+                      val custom = try { assets.open("hey_jarvis.ppn").use { i ->
+                          File(filesDir, "hey_jarvis.ppn").also { f -> f.outputStream().use { o -> i.copyTo(o) } } } }
+                          catch (_: Exception) { null }
+                      if (custom != null) b.setKeywordPath(custom.absolutePath) else b.setKeyword(Porcupine.BuiltInKeyword.JARVIS)
+                      porcupine = b.build(this, PorcupineManagerCallback { main.post { onWake() } })
+                      speak("Jarvis online.")
+                  } catch (e: Exception) {
+                      speak("Wake word failed to start. Check your access key.")
+                  }
+              }
+
+              private fun resumeWake() {
+                  if (!running || speaking) return
+                  try { porcupine?.start() } catch (_: Exception) {}
+              }
+
+              private fun onWake() {
+                  if (speaking) return
+                  try { porcupine?.stop() } catch (_: Exception) {}
+                  ToneGenerator(AudioManager.STREAM_MUSIC, 80).startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+                  listenOnce()
+              }
+
+              private fun listenOnce() {
+                  if (recognizer == null) {
+                      recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                          setRecognitionListener(object : RecognitionListener {
+                              override fun onResults(r: Bundle?) {
+                                  val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                                  if (t.isNullOrBlank()) resumeWake() else run(t.lowercase(Locale.getDefault()).trim())
+                              }
+                              override fun onError(e: Int) { resumeWake() }
+                              override fun onReadyForSpeech(p: Bundle?) {}
+                              override fun onBeginningOfSpeech() {}
+                              override fun onRmsChanged(v: Float) {}
+                              override fun onBufferReceived(b: ByteArray?) {}
+                              override fun onEndOfSpeech() {}
+                              override fun onPartialResults(b: Bundle?) {}
+                              override fun onEvent(t: Int, b: Bundle?) {}
+                          })
+                      }
+                  }
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                      putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                  }
+                  try { recognizer?.startListening(i) } catch (_: Exception) { resumeWake() }
+              }
+
+              private fun run(cmd: String) = commands.handle(cmd) { reply -> main.post { speak(reply) } }
+
+              private fun speak(text: String) {
+                  if (!ttsReady) return
+                  speaking = true
+                  try { porcupine?.stop() } catch (_: Exception) {}
+                  recognizer?.cancel()
+                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u${System.nanoTime()}")
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  try { porcupine?.stop(); porcupine?.delete() } catch (_: Exception) {}
+                  recognizer?.destroy(); tts.shutdown()
+                  wakeLock?.let { if (it.isHeld) it.release() }
+                  super.onDestroy()
+              }
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/jarvis/MainActivity.kt')"
+          cat > 'app/src/main/java/com/example/jarvis/MainActivity.kt' <<'JARVIS_EOF'
+          package com.example.jarvis
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private val perms = arrayOf(
+                  Manifest.permission.RECORD_AUDIO, Manifest.permission.CALL_PHONE,
+                  Manifest.permission.READ_CONTACTS, Manifest.permission.POST_NOTIFICATIONS
+              )
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val prefs = getSharedPreferences("jarvis", MODE_PRIVATE)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                      setBackgroundColor(Color.parseColor("#050b14")); setPadding(48, 48, 48, 48)
+                  }
+                  fun text(s: String, size: Float, color: String) = TextView(this).apply {
+                      this.text = s; textSize = size; setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER
+                  }
+                  root.addView(text("J.A.R.V.I.S", 28f, "#2ee6ff"))
+                  root.addView(text("Say “Jarvis” followed by a command", 14f, "#6f8ea3"))
+
+                  val key = EditText(this).apply {
+                      hint = "Anthropic API key (for open questions)"; setText(prefs.getString("api_key", ""))
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); setSingleLine()
+                      inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  }
+                  root.addView(key, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = 64 })
+
+                  val pv = EditText(this).apply {
+                      hint = "Picovoice AccessKey (wake word)"; setText(prefs.getString("pv_key", ""))
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); setSingleLine()
+                  }
+                  root.addView(pv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                  val start = Button(this).apply { text = "Activate Jarvis" }
+                  val stop = Button(this).apply { text = "Deactivate" }
+                  root.addView(start, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = 32 })
+                  root.addView(stop, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                  val overlay = Button(this).apply { text = "Allow launching apps from background" }
+                  root.addView(overlay, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = 32 })
+                  val batt = Button(this).apply { text = "Disable battery optimization (keeps Jarvis alive)" }
+                  root.addView(batt, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                  batt.setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                  }
+                  setContentView(root)
+
+                  start.setOnClickListener {
+                      prefs.edit().putString("api_key", key.text.toString().trim())
+                          .putString("pv_key", pv.text.toString().trim()).apply()
+                      if (perms.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
+                          requestPermissions(perms, 1); return@setOnClickListener
+                      }
+                      val i = Intent(this, JarvisService::class.java)
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                      Toast.makeText(this, "Jarvis is listening", Toast.LENGTH_SHORT).show()
+                  }
+                  stop.setOnClickListener { stopService(Intent(this, JarvisService::class.java)) }
+                  overlay.setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+              }
+
+              override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) {
+                  super.onRequestPermissionsResult(code, p, r)
+                  Toast.makeText(this, "Permissions updated. Tap Activate again.", Toast.LENGTH_SHORT).show()
+              }
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
+          cat > 'app/src/main/res/values/strings.xml' <<'JARVIS_EOF'
+          <resources><string name="app_name">Jarvis</string></resources>
+          JARVIS_EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'JARVIS_EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          JARVIS_EOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'JARVIS_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Jarvis"
+          include(":app")
+          JARVIS_EOF
+      - name: Build
+        working-directory: jarvis
+        run: gradle assembleDebug --no-daemon
+      - name: Rename APK
+        run: cp jarvis/app/build/outputs/apk/debug/app-debug.apk Jarvis.apk
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jarvis-${{ github.run_number }}
+          name: Jarvis APK ${{ github.run_number }}
+          files: Jarvis.apk
